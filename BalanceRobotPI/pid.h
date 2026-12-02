@@ -50,6 +50,11 @@ public:
     /// disable (default).
     void  setIntegralOutputCap(float cap);
 
+    /// Freeze the integrator (true) without removing its current
+    /// contribution from the output. Use this instead of switching Ki to 0:
+    /// zeroing Ki makes the I-term vanish and reappear as an output STEP.
+    void  setIntegratorHold(bool hold) { integratorHold_ = hold; }
+
     void  resetIntegral();
     void  reset();
 
@@ -57,7 +62,7 @@ public:
     float lastP() const { return lastP_; }
     float lastI() const { return lastI_; }
     float lastD() const { return lastD_; }
-    float integral() const { return integral_; }
+    float integral() const { return integralOut_; }
 
 private:
     // Kazançlar
@@ -66,7 +71,11 @@ private:
     float Kd_{0.0f};
 
     // Durum
-    float integral_{0.0f};
+    // Integrator state is kept in OUTPUT units (already multiplied by Ki),
+    // so changing Ki at runtime (sliders, auto-tuner candidates) never
+    // causes a jump in the output.
+    float integralOut_{0.0f};
+    bool  integratorHold_{false};
     float lastInput_{0.0f};
     float lastDerivFiltered_{0.0f};
     float setpoint_{0.0f};

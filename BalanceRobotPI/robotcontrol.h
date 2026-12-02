@@ -161,6 +161,7 @@ private:
 
     // -------- Sabitler --------
     static constexpr float RAD_TO_DEG = 57.29577951f;
+    static constexpr float GYRO_LSB_PER_DPS = 65.5f;   // MPU6050 ±500 °/s
     static constexpr int   PWM_LIMIT  = 255;
     static constexpr float ARM_TILT_THRESHOLD  = 8.0f;
     static constexpr float FALL_TILT_THRESHOLD = 40.0f;
@@ -209,6 +210,13 @@ private:
     // 0.04=8°/s (canlı). Sesli/joystick komutlarının ne kadar çabuk
     // ivmelendiğini belirler; settings.ini spdTiltSlew.
     float spdTiltSlew{0.04f};
+    // softPwm aralığı. wiringPi softPwm darbe birimi 100 µs olduğundan
+    // PWM frekansı = 10000 / aralık Hz. Eski 255 → 39 Hz (motor 25 ms'de bir
+    // güncelleniyor, robot titriyor). 100 → 100 Hz. Kontrol tarafı her
+    // zaman 0..255 ölçeğinde çalışır; applyMotors ölçekler.
+    int   softPwmRange_{100};
+    int   slipFrames_{0};          // ardışık "tekerlek boşta" döngü sayısı
+    float autoZeroSaved_{0.0f};    // settings.ini'ye en son yazılan autoZero
     int   learnMoveCmd_{60};   // PID ogrenme manevra siddeti (settings.ini)
     int   learnTurnCmd_{20};
     std::atomic<float> tempMaxVel_{0.0f};

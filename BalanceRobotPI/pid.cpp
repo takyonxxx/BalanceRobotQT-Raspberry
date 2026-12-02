@@ -45,7 +45,7 @@ void PID::setIntegralOutputCap(float cap)
 
 void PID::resetIntegral()
 {
-    integral_ = 0.0f;
+    integralOut_ = 0.0f;
     lastI_ = 0.0f;
 }
 
@@ -54,7 +54,8 @@ void PID::reset()
     Kp_ = 0.0f;
     Ki_ = 0.0f;
     Kd_ = 0.0f;
-    integral_ = 0.0f;
+    integralOut_ = 0.0f;
+    integratorHold_ = false;
     lastInput_ = 0.0f;
     lastDerivFiltered_ = 0.0f;
     setpoint_ = 0.0f;
@@ -90,11 +91,14 @@ float PID::compute(float input, float measuredRate)
     // Hata hesabı
     float error = setpoint_ - input;
 
-    // Küçük bir deadband — sürekli titreme önlemek için.
-    // Önceki sürümdeki 0.1°'lik deadband çok büyüktü ve denge kaybına
-    // sebep oluyordu; burada 0.02° gibi çok düşük tutuyoruz.
-    if (std::fabs(error) < deadband_) {
+    // SÜREKLİ deadband: bant içinde hata 0, dışında (hata - bant).
+    // Eski sürüm bant kenarında hatayı 0'dan tam değere SIÇRATIYORDU
+    // (Kp=33, bant 0.3° → çıkışta ani ~10 PWM basamağı); bu, dik konum
+    // etrafında bitmeyen bir ileri-geri limit çevrimi (titreme) üretir.
+    if (std::fabs(error) <= deadband_) {
         error = 0.0f;
+    } else {
+        error -= std::copysign(deadband_, error);
     }
 
     // P
@@ -116,39 +120,36 @@ float PID::compute(float input, float measuredRate)
     lastDerivFiltered_ = derivFiltered;
     float D = Kd_ * derivFiltered;
 
-    // I — önce ekle, sonra back-calculation ile düzelt
-    float trialIntegral = integral_ + error * dt;
-    
-    // Integral output cap: prevent the I-term from contributing more than
-    // ±integralOutputCap_ to the output. Clamp the integrator itself so
-    // that next time around it doesn't have a giant value to unwind.
-    if (integralOutputCap_ > 0.0f && Ki_ > 0.0f) {
-        float iLimit = integralOutputCap_ / Ki_;
-        if (trialIntegral >  iLimit) trialIntegral =  iLimit;
-        if (trialIntegral < -iLimit) trialIntegral = -iLimit;
+    // I — çıkış biriminde tutulur (Ki dahil). Hold aktifken dondurulur:
+    // katkısı çıkışta kalır ama büyümez/küçülmez.
+    float trialI = integralOut_;
+    if (Ki_ <= 0.0f) {
+        trialI = 0.0f;                       // I tamamen kapalı
+    } else if (!integratorHold_) {
+        trialI += Ki_ * error * dt;
     }
-    
-    float trialI = Ki_ * trialIntegral;
+    float iCap = (integralOutputCap_ > 0.0f) ? integralOutputCap_ : outputLimit_;
+    trialI = std::clamp(trialI, -iCap, iCap);
+
     float trialOutput = P + trialI + D;
 
-    // Back-calculation anti-windup: çıkış doyuma girdiğinde integratoru
-    // doyumdan dolayı oluşan farka göre geri çek.
+    // Anti-windup: çıkış doyumdayken integratörü yalnızca doyumu
+    // azaltacak yönde kabul et.
     float output;
     if (trialOutput > outputLimit_) {
         output = outputLimit_;
-        // sadece doyum azaltacak yönde integratoru kabul et
-        if (error < 0.0f) integral_ = trialIntegral;
+        if (trialI < integralOut_) integralOut_ = trialI;
     } else if (trialOutput < -outputLimit_) {
         output = -outputLimit_;
-        if (error > 0.0f) integral_ = trialIntegral;
+        if (trialI > integralOut_) integralOut_ = trialI;
     } else {
         output = trialOutput;
-        integral_ = trialIntegral;
+        integralOut_ = trialI;
     }
 
     // Telemetri için son bileşenleri sakla
     lastP_ = P;
-    lastI_ = Ki_ * integral_;
+    lastI_ = integralOut_;
     lastD_ = D;
 
     lastInput_ = input;

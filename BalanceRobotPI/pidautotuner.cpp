@@ -233,8 +233,8 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
         p_[0] = beginGains_.kp;
         p_[1] = beginGains_.kd;
         p_[2] = beginGains_.ki;
-        dp_[0] = std::max(0.15f * p_[0], 1.0f);     // Kp: ±15 %
-        dp_[1] = std::max(0.30f * p_[1], 0.02f);    // Kd: ±30 %
+        dp_[0] = std::max(0.10f * p_[0], 1.0f);     // Kp: ±10 %
+        dp_[1] = std::max(0.30f * p_[1], 0.10f);    // Kd: ±30 % (en az 0.10)
         dp_[2] = std::max(0.30f * p_[2], 0.05f);    // Ki: ±30 %
         applyParamVector();
         startCandidate(currentGains_);
@@ -281,8 +281,36 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
         return false;
     }
 
+    // Erken kurtarma: aday robotu devirmek üzere. Düşmeyi beklemeden adayı
+    // ele, manevrayı kes ve en iyi kazançlarla toparlan (gains() Recover
+    // fazında bestGains_ döndürür). Baseline ölçümünde uygulanmaz - orada
+    // dönülecek daha iyi bir set yok.
+    if (baselineDone_ &&
+        (phase_ == Phase::Settle || phase_ == Phase::Measure) &&
+        (std::fabs(angleErrDeg) > BAIL_ERR_DEG ||
+         std::fabs(gyroRateDps) > BAIL_RATE_DPS)) {
+        motionSpeedCmd_ = 0;
+        motionTurnCmd_  = 0;
+        disturbanceDeg_ = 0.0f;
+        candidateFailed_ = true;
+        phase_ = Phase::Recover;
+        loopCount_ = 0;
+        pushStatus(QString::asprintf(
+            "candidate bailed out (err %.1f deg, rate %.0f) Kp=%.1f Ki=%.2f Kd=%.3f",
+            angleErrDeg, gyroRateDps, currentGains_.kp, currentGains_.ki, currentGains_.kd));
+        return false;
+    }
+
     switch (phase_) {
     case Phase::Idle:
+        return false;
+
+    case Phase::Recover:
+        loopCount_++;
+        if (loopCount_ >= RECOVER_LOOPS) {
+            evalDone(std::numeric_limits<float>::infinity());
+            return !active_.load();
+        }
         return false;
 
     case Phase::Settle:

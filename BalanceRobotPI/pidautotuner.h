@@ -53,7 +53,10 @@ public:
 
     // ---- control-loop thread only ----
     /// Gains the control loop should use this cycle.
-    Gains gains() const { return currentGains_; }
+    /// During the Recover phase (a candidate was bailed out because the
+    /// robot was about to tip) the best-known gains are used so the robot
+    /// can catch itself before the next candidate starts.
+    Gains gains() const { return phase_ == Phase::Recover ? bestGains_ : currentGains_; }
     /// Target-angle disturbance (deg) to add this cycle. 0 outside pulses.
     float disturbance() const { return disturbanceDeg_; }
     /// Maneuver intensity (settings.ini: learnMoveCmd / learnTurnCmd).
@@ -80,7 +83,7 @@ public:
     QString takeStatus();               // "" when queue empty
 
 private:
-    enum class Phase { Idle, Settle, Measure };
+    enum class Phase { Idle, Settle, Measure, Recover };
 
     void  pushStatus(const QString &s);
     void  startCandidate(const Gains &g);
@@ -108,6 +111,14 @@ private:
     static constexpr int   BACK_START  = 600,  BACK_END  = 760;   // 0.8 s sur
     static constexpr int   LEFT_START  = 1050, LEFT_END  = 1150;  // 0.5 s don
     static constexpr int   RIGHT_START = 1300, RIGHT_END = 1400;  // 0.5 s don
+    // Erken kurtarma: aday kazançlarla açı hatası bu eşiği aşarsa robot
+    // DÜŞMEDEN aday başarısız sayılır, en iyi kazançlara dönülür ve
+    // RECOVER_LOOPS boyunca toparlanması beklenir. Öğrenmenin "her seferinde
+    // düşerek" yarıda kalmasını önler.
+    static constexpr float BAIL_ERR_DEG       = 4.5f;
+    // Büyüyen salınım açı hatasından önce gyro hızında görünür.
+    static constexpr float BAIL_RATE_DPS      = 160.0f;
+    static constexpr int   RECOVER_LOOPS      = 500;    // 2.5 s
     static constexpr int   MAX_EVALS          = 40;     // hard cap (~8 min)
     static constexpr int   MAX_FALLS          = 5;      // manevrali testte pay genis
     static constexpr float CONVERGE_FRAC      = 0.05f;  // sum(dp)/sum(p)
@@ -115,7 +126,9 @@ private:
     // Gain bounds: [kp, kd, ki] order (twiddle tunes kd before ki — damping
     // is what fixes the "falls over after a push" symptom).
     static constexpr float GMIN[3] = { 5.0f, 0.010f, 0.05f };
-    static constexpr float GMAX[3] = { 60.0f, 0.60f, 1.50f };
+    // Kd üst sınırı 0.60 → 2.0: düşme kayıtları sönümlemenin (D) P'nin
+    // yanında yok denecek kadar küçük kaldığını gösterdi.
+    static constexpr float GMAX[3] = { 60.0f, 2.00f, 1.50f };
 
     // ---- twiddle state ----
     float  p_[3]  = {0, 0, 0};      // [kp, kd, ki]

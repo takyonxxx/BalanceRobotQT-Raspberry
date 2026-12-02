@@ -46,12 +46,15 @@ RobotControl::RobotControl(QObject *parent) : QThread(parent)
 
     // Pitch PID
     anglePid.setOutputLimit((float)PWM_LIMIT);
-    // 0.3° deadband — small wobble around vertical doesn't get amplified.
-    // Mechanical play in the wheels means anything tighter creates motor chatter.
-    anglePid.setDeadband(0.3f);
-    // Tighter derivative low-pass: 0.10 instead of 0.15 smooths more
-    // high-frequency gyro noise that was driving the back-and-forth oscillation.
-    anglePid.setDerivativeFilter(0.10f);
+    // Küçük ve SÜREKLİ deadband (pid.cpp): 0.3°'lik basamaklı bant dik
+    // konum etrafında limit çevrimi (titreme) üretiyordu.
+    anglePid.setDeadband(0.1f);
+    // Türev filtresi neredeyse kapalı (alpha 0.7 ≈ 2-3 ms gecikme).
+    // Düşme kayıtlarında ölçülen: PWM'den gövde tepkisine ~24 ms gecikme
+    // var (çoğu mekanik: dişli boşluğu/esneme). Buna filtre gecikmesi de
+    // eklenince D terimi 6-7 Hz'lik salınımı sönümlemek yerine besliyordu.
+    // Gyro zaten MPU içinde filtreli; yazılımda ek gecikme istemiyoruz.
+    anglePid.setDerivativeFilter(0.7f);
     // Integral output cap: stop wind-up at ±50 PWM. The I-term is there to
     // compensate steady-state bias (CG offset, motor mismatch), not to
     // dominate the control loop. Without this cap, Ki=0.8 was creating
@@ -118,6 +121,8 @@ void RobotControl::loadSettings()
     spdMaxTilt = settings.value("spdMaxTilt", 7.0f).toFloat();
     spdMaxVel  = settings.value("spdMaxVel",  5.0f).toFloat();
     spdTiltSlew = settings.value("spdTiltSlew", 0.04f).toFloat();
+    softPwmRange_ = std::clamp(settings.value("softPwmRange", 100).toInt(), 50, 255);
+    autoZeroSaved_ = autoZeroIntegral;
     learnMoveCmd_ = settings.value("learnMoveCmd", 60).toInt();
     learnTurnCmd_ = settings.value("learnTurnCmd", 20).toInt();
 
@@ -151,6 +156,8 @@ void RobotControl::saveSettings()
     settings.setValue("spdMaxTilt",      spdMaxTilt);
     settings.setValue("spdMaxVel",       spdMaxVel);
     settings.setValue("spdTiltSlew",     spdTiltSlew);
+    settings.setValue("softPwmRange",    softPwmRange_);
+    autoZeroSaved_ = autoZeroIntegral;
     settings.setValue("learnMoveCmd",    learnMoveCmd_);
     settings.setValue("learnTurnCmd",    learnTurnCmd_);
     // Migrate old key names: if present from older builds, drop them.
@@ -177,8 +184,14 @@ bool RobotControl::initGyroMeter()
     qDebug(ok ? "MPU6050 OK" : "MPU6050 connection failed");
 
     if (ok) {
-        // DLPF 3 ≈ 44 Hz bandwidth - gyro gürültüsünü azalt
-        gyroMPU->setDLPFMode(3);
+        // DLPF 2 ≈ 94 Hz (gecikme ~3 ms). Eski mod 3 (44 Hz) ~5 ms gecikme
+        // ekliyordu; kontrol döngüsü gecikmeyle sınırlı olduğu için her ms önemli.
+        gyroMPU->setDLPFMode(2);
+        // Gyro aralığı ±500 °/s. Varsayılan ±250 °/s'de düşme kayıtlarında
+        // gyro defalarca ±250'de KIRPILIYORDU (sert salınımda gövde daha
+        // hızlı dönüyor); kırpılan hız hem açı kestirimini hem D terimini
+        // bozar. Ölçek: 65.5 LSB/(°/s).
+        gyroMPU->setFullScaleGyroRange(MPU6050_GYRO_FS_500);
     }
     return ok;
 }
@@ -202,8 +215,9 @@ bool RobotControl::initwiringPi()
     digitalWrite(PWMR1, LOW);
     digitalWrite(PWMR2, LOW);
 
-    softPwmCreate(PWML, 0, PWM_LIMIT);
-    softPwmCreate(PWMR, 0, PWM_LIMIT);
+    // Aralık küçüldükçe PWM frekansı artar (bkz. softPwmRange_ açıklaması).
+    softPwmCreate(PWML, 0, softPwmRange_);
+    softPwmCreate(PWMR, 0, softPwmRange_);
 
     // Encoder interrupt pins — diagnostic mode only. Each rising edge
     // bumps a counter; the run loop logs counter deltas periodically so
@@ -293,9 +307,9 @@ void RobotControl::calibrateGyroBias()
 
         for (int i = 0; i < N; ++i) {
             readImu();
-            float xf = (float)gx_ / 131.0f;
-            float yf = (float)gy_ / 131.0f;
-            float zf = (float)gz_ / 131.0f;
+            float xf = (float)gx_ / GYRO_LSB_PER_DPS;
+            float yf = (float)gy_ / GYRO_LSB_PER_DPS;
+            float zf = (float)gz_ / GYRO_LSB_PER_DPS;
             bufX[i] = xf; bufY[i] = yf; bufZ[i] = zf;
             sx += xf; sy += yf; sz += zf;
             QThread::msleep(5);
@@ -370,13 +384,23 @@ void RobotControl::updateEstimates(float dt)
     accelAngle_ = std::atan2((float)ay_, (float)az_) * RAD_TO_DEG;
 
     // Gyro rate, bias düzeltili
-    gyroRateX_ = ((float)gx_ / 131.0f) - gyroBiasX_;
-    gyroRateZ_ = ((float)gz_ / 131.0f) - gyroBiasZ_;
+    gyroRateX_ = ((float)gx_ / GYRO_LSB_PER_DPS) - gyroBiasX_;
+    gyroRateZ_ = ((float)gz_ / GYRO_LSB_PER_DPS) - gyroBiasZ_;
 
     // Yaw için düşük geçiren filtre — gyroZ çok gürültülü olabiliyor,
     // PID'e ham veri vermek diferansiyele patlamalar bindirir.
     const float yawAlpha = 0.25f;   // 0..1, küçük → daha yumuşak
     gyroRateZFilt_ = yawAlpha * gyroRateZ_ + (1.0f - yawAlpha) * gyroRateZFilt_;
+
+    // İvmeölçer güven ayarı: toplam ivme 1 g'den saptıkça (tümsek, halı,
+    // sarsıntı, sert fren) accel açısı güvenilmezdir; ölçüm gürültüsü R
+    // büyütülür ve o anlarda açı gyro'ya dayanır. Düz zeminde etkisizdir.
+    {
+        const float fx = (float)ax_, fy = (float)ay_, fz = (float)az_;
+        const float magG = std::sqrt(fx*fx + fy*fy + fz*fz) / 16384.0f;   // ±2 g
+        const float dev  = std::fabs(magG - 1.0f) / 0.05f;
+        kalman.setRmeasure(0.03 * (1.0 + std::min(dev * dev, 100.0f)));
+    }
 
     // Kalman ile pitch füzyonu
     currentAngle_ = (float)kalman.getAngle(accelAngle_, gyroRateX_, dt);
@@ -410,6 +434,8 @@ void RobotControl::resetControlState()
     brakePulseValue_ = 0.0f;
     spdPidIntegral_ = 0.0f;
     targetVelFilt_ = 0.0f;
+    slipFrames_ = 0;
+    anglePid.setIntegratorHold(false);
     // Position hold — re-lock at whatever the current chassis position is.
     long encL_eff = encoderInvertL_ ? -encLeftTicks_  : encLeftTicks_;
     long encR_eff = encoderInvertR_ ? -encRightTicks_ : encRightTicks_;
@@ -574,12 +600,15 @@ void RobotControl::controlLoop(float /*dt*/)
     int curSpeed = (std::abs(curSpeedRaw) < 15) ? 0 : curSpeedRaw;
 
     if (curSpeed == 0) {
-        zeroSpeedFrames_++;
+        if (zeroSpeedFrames_ < 1000000) zeroSpeedFrames_++;
     } else {
         zeroSpeedFrames_ = 0;
     }
-    if (zeroSpeedFrames_ == 10 && lastCommitedSpeed_ != 0) {
-        anglePid.resetIntegral();
+    // NOT: Eskiden komut bırakıldıktan 10 döngü sonra pitch integrali
+    // sıfırlanıyordu. Bu, tam fren anında çıkışta ±50 PWM'e varan ani bir
+    // basamak demekti ("ileri git...dur" devrilmelerinin bir nedeni).
+    // İntegral artık sıfırlanmıyor; tavanı zaten ±50 PWM.
+    if (zeroSpeedFrames_ == 10) {
         lastCommitedSpeed_ = 0;
     }
     if (curSpeed != 0) {
@@ -670,14 +699,15 @@ void RobotControl::controlLoop(float /*dt*/)
     spdPidIntegral_ += SPD_PID_KI * velErr * LOOP_DT_TARGET;
     spdPidIntegral_ = std::clamp(spdPidIntegral_, -SPD_PID_I_LIMIT, SPD_PID_I_LIMIT);
 
-    // ANTI-WINDUP / BRAKE RELEASE: when user releases stick AND chassis
-    // is nearly stopped, decay the integrator quickly. Otherwise leftover
-    // integral from extended motion holds a tilt offset that causes drift
-    // (saw in logs: spdTilt held +0.80 for seconds after stop, robot
-    // crept forward). Decay only when both target=0 AND |vel| small —
-    // during active braking we WANT the integral to stay big.
-    if (curSpeed == 0 && std::fabs(chassisVelFilt_) < 0.5f) {
-        spdPidIntegral_ *= 0.90f;   // ~22 loops (110 ms) to halve
+    // BRAKE RELEASE: komut bırakıldıktan sonraki ilk 2 saniyede, şasi
+    // neredeyse durmuşken sürüşten artan integrali yumuşakça boşalt
+    // (~22 döngüde yarılanır). Eski kod bunu SÜREKLİ ve 0.90 ile (7 döngüde
+    // yarı) yapıyordu: dururken hız halkasının trim hatasını telafi eden
+    // integrali her seferinde siliniyor, robot kayıyor, integral yeniden
+    // doluyor, yine siliniyordu → yerinde ileri-geri gezinme. 2 saniyeden
+    // sonra kalan kalıcı eğim aşağıda trim'e aktarılır.
+    if (curSpeed == 0 && zeroSpeedFrames_ < 400 && std::fabs(chassisVelFilt_) < 0.5f) {
+        spdPidIntegral_ *= 0.97f;
     }
 
     float speedTiltTarget = velErr * SPD_PID_KP + spdPidIntegral_;
@@ -733,6 +763,28 @@ void RobotControl::controlLoop(float /*dt*/)
 
     targetAngle_ = std::clamp(targetAngle_, -12.0f, 12.0f);
 
+    // -------- Otomatik trim öğrenme --------
+    // Robot komutsuz ve sakin dururken hız halkasının sürekli uyguladığı
+    // eğim, mekanik denge açısının trim'den farkıdır. Bu eğim yavaşça
+    // (~5 s zaman sabiti) autoZeroIntegral'a AKTARILIR: trim'e eklenen
+    // miktar aynı anda hız halkasından düşülür, hedef açı değişmez
+    // (darbesiz). Eski sürüm trim'i pitch PID'in I-teriminden öğreniyordu;
+    // o terim trim hatasını değil tutma torkunu (eğim, sürtünme) taşır, bu
+    // yüzden eğimli zeminde trim ±8°'ye kadar kayıp robotu deviriyordu.
+    if (!learnActive && curSpeed == 0 &&
+        needTurnL.load() == 0 && needTurnR.load() == 0 &&
+        zeroSpeedFrames_ >= 400 && armRampCount_ >= ARM_RAMP_SAMPLES &&
+        std::fabs(chassisVelFilt_) < 1.0f &&
+        std::fabs(currentAngle_ - targetAngle_) < 1.5f) {
+        const float before = autoZeroIntegral;
+        autoZeroIntegral = std::clamp(before + 0.001f * speedTilt, -8.0f, 8.0f);
+        const float moved = autoZeroIntegral - before;        // hedef açı ekseninde
+        const float movedSpd = pidInvert_ ? -moved : moved;   // hız halkası ekseninde
+        spdPidIntegral_  -= movedSpd;
+        speedOffsetFilt_ -= movedSpd;
+        if (std::fabs(autoZeroIntegral - autoZeroSaved_) > 0.2f) saveDirty = true;
+    }
+
     anglePid.setSetpoint(targetAngle_);
 
     // -------- Dynamic pitch PID gain shaping --------
@@ -766,33 +818,20 @@ void RobotControl::controlLoop(float /*dt*/)
         baseKd = g.kd;
     }
 
-    float effKi = baseKi;
-    if (std::fabs(chassisVelFilt_) > 3.0f) {
-        effKi = 0.0f;
-    }
-    if (armRampCount_ < ARM_RAMP_SAMPLES) {
-        effKi = 0.0f;
-    }
+    // İntegratör DONDURULUR (Ki sıfırlanmaz): Ki'yi 0 yapmak I katkısını
+    // çıkıştan bir anda silip sonra bir anda geri getiriyordu - hız eşiği
+    // her aşıldığında ve arm'dan 1 s sonra ±50 PWM'e varan darbe.
+    anglePid.setIntegratorHold(std::fabs(chassisVelFilt_) > 3.0f ||
+                               armRampCount_ < ARM_RAMP_SAMPLES);
+    // Kd artık hızla AZALTILMIYOR. Eski kod |gyro| > 100 °/s iken Kd'yi
+    // sıfıra doğru kısıyordu; yani robot en sert sallandığı anda sönümleme
+    // kapanıyordu. Düşme kayıtlarında görülen büyüyen ~6 Hz salınımın
+    // (±1.5° → ±4° → ±15° → düşme) nedenlerinden biri buydu.
     float effKd = baseKd;
-    float absGyroX = std::fabs(gyroRateX_);
-    if (absGyroX > 100.0f) {
-        float fade = std::max(0.0f, 1.0f - (absGyroX - 100.0f) / 100.0f);
-        effKd = baseKd * fade;
-    }
-    anglePid.setTunings(baseKp, effKi, effKd);
+    anglePid.setTunings(baseKp, baseKi, effKd);
 
     float pidOut = anglePid.compute(currentAngle_, gyroRateX_);
     if (pidInvert_) pidOut = -pidOut;
-
-    // -------- Otomatik trim öğrenme (uzun süreli) --------
-    // Komut yokken ve dengedeyken, sürekli taşınan integral ofsetini yavaşça
-    // autoZeroIntegral'a aktar.
-    if (needSpeed.load() == 0 && needTurnL.load() == 0 && needTurnR.load() == 0 &&
-        std::fabs(currentAngle_ - targetAngle_) < 1.5f) {
-        float i_term = anglePid.lastI();
-        autoZeroIntegral += 0.00005f * i_term;
-        autoZeroIntegral = std::clamp(autoZeroIntegral, -8.0f, 8.0f);
-    }
 
     // -------- Yaw control (encoder-based) --------
     //
@@ -872,50 +911,52 @@ void RobotControl::controlLoop(float /*dt*/)
     rawL = std::clamp(rawL, -PWM_LIMIT, PWM_LIMIT);
     rawR = std::clamp(rawR, -PWM_LIMIT, PWM_LIMIT);
 
+    // -------- Predictive max-effort recovery --------
+    //
+    // (açı hatası × gyro hızı) pozitifse robot eğik VE aynı yönde daha da
+    // devriliyor demektir. Eşik aşılınca motorlar düşmeyi yakalayacak yönde
+    // tam güce çıkarılır. Eşik: 1500 = 8° × 188°/s veya 5° × 300°/s.
+    //
+    // DÜZELTME: Eski kodda bu darbenin işareti PID çıkışının TERSİYDİ
+    // (PID: -angErr yönü; darbe: +angErr yönü). Yani sert bir sarsıntıda
+    // robot tam güçle düştüğü yönün tersine, tekerlekleri altından kaçacak
+    // şekilde sürülüyor ve kurtarılabilir durum kesin düşüşe dönüyordu.
+    // Artık yön PID'in P terimiyle aynı.
+    float angErr = currentAngle_ - targetAngle_;
+    float divergence = angErr * gyroRateX_;
+    if (divergence > 1500.0f) {
+        int sign = (angErr > 0) ? -1 : +1;      // PID: hata = hedef - açı
+        if (pidInvert_) sign = -sign;
+        rawL = sign * PWM_LIMIT;
+        rawR = sign * PWM_LIMIT;
+    }
+
     if (motorInvertL_) rawL = -rawL;
     if (motorInvertR_) rawR = -rawR;
 
     // -------- Slip / airborne detection --------
     //
-    // If the wheels are spinning fast (|encoder vel| large) but the robot
-    // body is NOT rotating much (|gyroX| small), the wheels have lost
-    // traction OR the robot is being held up off the ground. In either
-    // case, pumping more PWM is pointless and will cause a violent jolt
-    // when traction returns. Cut motor output and let the loop catch up.
+    // Tekerlekler çok hızlı dönüyor ama gövde dönmüyorsa robot havada
+    // tutuluyor (veya tekerlek boşta) demektir; motoru kes.
     //
-    // Thresholds:
-    //   |vel| > 8 ticks/loop      ≈ 40 cm/s wheel speed
-    //   |gyroX| < 30 °/s          robot body essentially still
-    // When both true, suspect slip → output 0 this cycle.
-    float velAbsCheck   = std::fabs(chassisVelFilt_);
-    float gyroAbsCheck  = std::fabs(gyroRateX_);
-    if (velAbsCheck > 8.0f && gyroAbsCheck < 30.0f) {
+    // DÜZELTME: Eski kod bunu TEK döngülük ölçümle ve 8 tick/döngü eşiğiyle
+    // yapıyordu. Sert bir itmeden toparlanırken tekerleklerin gövdeyi
+    // yakalamak için hızlanması tam olarak bu koşulu sağlar; motorlar en
+    // gerekli anda sıfırlanıp geri geliyor (titreme) ve robot düşüyordu.
+    // Artık koşulun 0.3 s kesintisiz sürmesi ve hızın normal sürüş
+    // tavanının belirgin üstünde olması gerekiyor.
+    // Ayrıca robot belirgin biçimde eğikken (|hata| ≥ 3°) ASLA kesilmez:
+    // eğik robotun tekerleklerinin hızla koşması toparlanmanın kendisidir.
+    const float slipVel = std::max(10.0f, 2.0f * MAX_TARGET_VEL);
+    if (std::fabs(chassisVelFilt_) > slipVel && std::fabs(gyroRateX_) < 30.0f &&
+        std::fabs(angErr) < 3.0f) {
+        if (slipFrames_ < 100000) slipFrames_++;
+    } else {
+        slipFrames_ = 0;
+    }
+    if (slipFrames_ > 60) {
         rawL = 0;
         rawR = 0;
-    }
-
-    // -------- Predictive max-effort recovery --------
-    //
-    // The product (currentAngle - targetAngle) * gyroRateX is positive when
-    // the robot is leaning AND the gyro confirms the lean is accelerating
-    // in the same direction. That's the signature of an unrecoverable
-    // fall starting to build. The normal PID gain may not catch up in
-    // time. When this product exceeds a threshold, slam the motors at
-    // max counter-effort to break the divergence before pitch becomes
-    // unrecoverable.
-    //
-    // Threshold: |angle * gyroX| > 1500 = 8° × 188°/s, or 5° × 300°/s.
-    // Previously 600 — that turned out to trigger during normal balance
-    // motion (small angle + moderate gyro rate is COMMON, not a fall),
-    // producing false max-PWM jolts that drove the chassis into
-    // sustained oscillation. 1500 reserves this for genuine tip-overs.
-    float angErr = currentAngle_ - targetAngle_;
-    float divergence = angErr * gyroRateX_;
-    if (divergence > 1500.0f) {
-        int sign = (angErr > 0) ? +1 : -1;
-        if (pidInvert_) sign = -sign;
-        rawL = sign * PWM_LIMIT;
-        rawR = sign * PWM_LIMIT;
     }
 
     // Soft start — 1 second linear PWM ramp (200 loops at 200 Hz).
@@ -941,7 +982,6 @@ void RobotControl::controlLoop(float /*dt*/)
     pwmR_ = rawR;
     applyMotors(pwmL_, pwmR_);
 
-
     // ---- PID öğrenme modu: örnek besle / sonucu işle ----
     if (learnActive) {
         // Yalnizca GERCEK kullanici girisi aday olcumunu yeniden baslatir;
@@ -965,15 +1005,23 @@ void RobotControl::controlLoop(float /*dt*/)
 
 void RobotControl::applyMotors(int pwmL, int pwmR)
 {
+    // Kontrol ölçeği (0..255) → softPwm aralığı. Sıfır olmayan komut en az
+    // 1 birim darbe üretir.
+    auto duty = [this](int pwm) {
+        int a = std::abs(pwm);
+        if (a == 0) return 0;
+        return std::clamp((a * softPwmRange_ + PWM_LIMIT / 2) / PWM_LIMIT, 1, softPwmRange_);
+    };
+
     // Sağ motor
     if (pwmR > 0) {
         digitalWrite(PWMR1, HIGH);
         digitalWrite(PWMR2, LOW);
-        softPwmWrite(PWMR, pwmR);
+        softPwmWrite(PWMR, duty(pwmR));
     } else if (pwmR < 0) {
         digitalWrite(PWMR1, LOW);
         digitalWrite(PWMR2, HIGH);
-        softPwmWrite(PWMR, -pwmR);
+        softPwmWrite(PWMR, duty(pwmR));
     } else {
         digitalWrite(PWMR1, LOW);
         digitalWrite(PWMR2, LOW);
@@ -984,11 +1032,11 @@ void RobotControl::applyMotors(int pwmL, int pwmR)
     if (pwmL > 0) {
         digitalWrite(PWML1, LOW);
         digitalWrite(PWML2, HIGH);
-        softPwmWrite(PWML, pwmL);
+        softPwmWrite(PWML, duty(pwmL));
     } else if (pwmL < 0) {
         digitalWrite(PWML1, HIGH);
         digitalWrite(PWML2, LOW);
-        softPwmWrite(PWML, -pwmL);
+        softPwmWrite(PWML, duty(pwmL));
     } else {
         digitalWrite(PWML1, LOW);
         digitalWrite(PWML2, LOW);
