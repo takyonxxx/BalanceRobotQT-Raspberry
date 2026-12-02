@@ -16,7 +16,9 @@ class SettingsViewController: UIViewController {
     // PID sliders
     private let pSlider = LabeledSlider(title: "P (Proportional)", min: 0, max: 100, format: "%.0f")
     private let iSlider = LabeledSlider(title: "I (Integral)",     min: 0, max: 255, format: "%.2f", scaleDivider: 100)
-    private let dSlider = LabeledSlider(title: "D (Derivative)",   min: 0, max: 50,  format: "%.2f", scaleDivider: 100)
+    // D aralığı 0..5.00. BLE baytı = Kd × 50 (0.02 adım, bayt 0..250);
+    // Pi tarafı (balancerobot.cpp mPD) aynı ölçeği kullanır.
+    private let dSlider = LabeledSlider(title: "D (Derivative)",   min: 0, max: 250, format: "%.2f", scaleDivider: 50)
     // Angle trim İŞARETLİ: -10..+10°, varsayılan tam ortada (0). Slider ham
     // değeri derece*10 tutar (-100..+100); tele giderken +100 ofsetlenir.
     private let acSlider = LabeledSlider(title: "Angle trim (AC)", min: -100, max: 100, format: "%.1f°", scaleDivider: 10)
@@ -533,7 +535,7 @@ class SettingsViewController: UIViewController {
         //    Slider raw values match the byte values sent over BLE:
         //      mPP byte = Kp                (Kp 25  → byte 25)
         //      mPI byte = Ki × 100          (Ki 0.4 → byte 40)
-        //      mPD byte = Kd × 100          (Kd 0.10 → byte 10)
+        //      mPD byte = Kd × 50           (Kd 0.94 → byte 47)
         //      mAC byte = AC × 10           (AC 0   → byte 0)
         //      mSD byte = SD × 10           (SD 2.0 → byte 20)
         //
@@ -541,9 +543,9 @@ class SettingsViewController: UIViewController {
         // fresh Pi (no settings.ini) and an iOS reset both end up at
         // the same point.
         let robotDefaults: [(Byte, UInt8, Float)] = [
-            (mPP, 33,  33),    // Kp = 33 (öğrenilen 32.7'nin bayt karşılığı)
-            (mPI, 83,  83),    // Ki = 0.83 (real); slider raw 83
-            (mPD, 14,  14),    // Kd = 0.14 (öğrenilen 0.138'in bayt karşılığı)
+            (mPP, 48,  48),    // Kp = 48 (öğrenilen 47.9'un bayt karşılığı)
+            (mPI, 49,  49),    // Ki = 0.49 (real); slider raw 49
+            (mPD, 47,  47),    // Kd = 0.94 (frenlemede 0.81'den iyi; bayt = Kd × 50)
             (mAC, 100, 0),     // AC = 0° (işaretli kodlama: bayt 100 = orta)
             (mSD, 20,  20),    // SD = 2.0
             (mSpdKp,      25, 25), // Speed Kp = 0.25   (slider raw 25 → /100)

@@ -49,10 +49,12 @@
 // channel B (SPD_PUL_*) to recover direction. All four inputs use internal
 // pull-ups (PUD_UP).
 // -----------------------------------------------------------------------------
-#define SPD_INT_L 16    // Left  motor encoder — channel A (interrupt)
-#define SPD_PUL_L 12    // Left  motor encoder — channel B (direction sample)
-#define SPD_INT_R 18    // Right motor encoder — channel A (interrupt)
-#define SPD_PUL_R 22    // Right motor encoder — channel B (direction sample)
+// NOT: Motor testi (2026-12-02) "L" motorunun 18/22'ye, "R" motorunun 16/12'ye
+// bağlı encoder'ı döndürdüğünü gösterdi; etiketler buna göre düzeltildi.
+#define SPD_INT_L 18    // Left  motor encoder — channel A (interrupt)
+#define SPD_PUL_L 22    // Left  motor encoder — channel B (direction sample)
+#define SPD_INT_R 16    // Right motor encoder — channel A (interrupt)
+#define SPD_PUL_R 12    // Right motor encoder — channel B (direction sample)
 
 using namespace std;
 

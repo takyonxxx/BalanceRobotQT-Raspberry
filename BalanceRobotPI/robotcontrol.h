@@ -8,6 +8,7 @@
 #include <QString>
 #include "pid.h"
 #include "pidautotuner.h"
+#include "pidadapter.h"
 #include "constants.h"
 #include "i2cdev.h"
 #include "mpu6050.h"
@@ -156,6 +157,12 @@ private:
     PID    anglePid;
     PID    yawPid;
     PidAutoTuner pidTuner_;
+    // Düğmesiz sürekli ince ayar (settings.ini: autoAdapt=true/false).
+    PidAdapter   pidAdapter_;
+    bool  adaptEnabled_{true};
+    // Çapa: sürekli ayarın etrafında en fazla ±%25 gezebileceği kazançlar
+    // (son tam PID öğrenme sonucu ya da elle girilen değer). aggKi ölçeğinde.
+    float adaptAnchorKp_{0.0f}, adaptAnchorKi_{0.0f}, adaptAnchorKd_{0.0f};
     MPU6050* gyroMPU{nullptr};
     Kalman   kalman;
 
@@ -190,9 +197,9 @@ private:
     // in robotcontrol.cpp. These values are used when no settings.ini
     // exists yet (constructor writes them out via saveSettings()).
     //   Kp=25, Ki=40 (UI scale → real Ki=0.4), Kd=0.10
-    float aggKp{32.7f};
-    float aggKi{83.0f};
-    float aggKd{0.138f};
+    float aggKp{47.9f};
+    float aggKi{49.4f};
+    float aggKd{0.94f};
     float aggAC{0.0f};
 
     // Legacy: SD slider field kept for iOS-side compatibility but not
@@ -209,13 +216,17 @@ private:
     // Hedef eğim rampa hızı (derece/döngü). 0.02=4°/s (çok nazik),
     // 0.04=8°/s (canlı). Sesli/joystick komutlarının ne kadar çabuk
     // ivmelendiğini belirler; settings.ini spdTiltSlew.
-    float spdTiltSlew{0.04f};
+    float spdTiltSlew{0.06f};
     // softPwm aralığı. wiringPi softPwm darbe birimi 100 µs olduğundan
     // PWM frekansı = 10000 / aralık Hz. Eski 255 → 39 Hz (motor 25 ms'de bir
     // güncelleniyor, robot titriyor). 100 → 100 Hz. Kontrol tarafı her
     // zaman 0..255 ölçeğinde çalışır; applyMotors ölçekler.
-    int   softPwmRange_{100};
+    int   softPwmRange_{50};
     int   slipFrames_{0};          // ardışık "tekerlek boşta" döngü sayısı
+    int   motorDeadL_{0};          // motor başına ek PWM (0..255 ölçeği): kalkış eşiği farkını kapatır
+    int   motorDeadR_{0};
+    bool  motorTest_{false};       // settings.ini motorTest=true → açılışta tek seferlik motor testi
+    void  runMotorTest();
     float autoZeroSaved_{0.0f};    // settings.ini'ye en son yazılan autoZero
     int   learnMoveCmd_{60};   // PID ogrenme manevra siddeti (settings.ini)
     int   learnTurnCmd_{20};
@@ -296,7 +307,7 @@ private:
     //   YAW_P: 100 tick offset (~50 cm wheel separation walked off
     //          course ~5 cm sideways) → 15 PWM turnBias. P = 0.15
     //   YAW_D: 5 tick/loop rotation rate → 10 PWM damping. D = 2.0
-    long  lockedYawDiff_{0};            // (encR_eff - encL_eff) at lock
+    long  lockedYawDiff_{0};            // (encL_eff - encR_eff) at lock
     bool  yawHoldActive_{false};
     float yawDiffVelFilt_{0.0f};
     long  lastYawDiff_{0};

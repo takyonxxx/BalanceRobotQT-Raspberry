@@ -227,7 +227,8 @@ void BalanceRobot::onDataReceived(QByteArray data)
         switch (parsedCommand) {
         case mPP:    sendData(mPP, (uint8_t)std::clamp<int>((int)robotControl->getAggKp(), 0, 255)); break;
         case mPI:    sendData(mPI, (uint8_t)std::clamp<int>((int)(robotControl->getAggKi()), 0, 255)); break;
-        case mPD:    sendData(mPD, (uint8_t)std::clamp<int>((int)(100*robotControl->getAggKd()), 0, 255)); break;
+        // Kd baytı = Kd × 50 (aralık 0..5.00, 0.02 adım). iOS D kaydırıcısı aynı ölçekte.
+        case mPD:    sendData(mPD, (uint8_t)std::clamp<int>((int)std::lround(50.0f*robotControl->getAggKd()), 0, 250)); break;
         // AC (angle trim) İŞARETLİ: -10..+10° -> tel baytı = AC*10 + 100
         // (0..200). Eski kodlama işaretsizdi ve eksi trim gönderilemiyordu.
         case mAC:    sendData(mAC, (uint8_t)std::clamp<int>((int)std::lround(10.0f*robotControl->getAggAC()) + 100, 0, 200)); break;
@@ -251,7 +252,7 @@ void BalanceRobot::onDataReceived(QByteArray data)
         switch (parsedCommand) {
         case mPP: robotControl->setAggKp((float)value); qDebug() << "Kp =" << robotControl->getAggKp(); break;
         case mPI: robotControl->setAggKi((float)value); qDebug() << "Ki =" << robotControl->getAggKi(); break;
-        case mPD: robotControl->setAggKd(value / 100.0f); qDebug() << "Kd =" << robotControl->getAggKd(); break;
+        case mPD: robotControl->setAggKd(std::min(value, 250) / 50.0f); qDebug() << "Kd =" << robotControl->getAggKd(); break;
         case mAC: robotControl->setAggAC((value - 100) / 10.0f); qDebug() << "AC =" << robotControl->getAggAC(); break;   // işaretli: bayt-100 -> derece*10
         case mSD: robotControl->setAggSD(value / 10.0f); qDebug() << "SD =" << robotControl->getAggSD(); break;
         case mSpdKp:      robotControl->setSpdKp(value / 100.0f); qDebug() << "Speed Kp =" << robotControl->getSpdKp(); break;

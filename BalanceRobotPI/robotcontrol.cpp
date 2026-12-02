@@ -1,5 +1,6 @@
 #include "robotcontrol.h"
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <vector>
 #include <chrono>
@@ -96,9 +97,12 @@ void RobotControl::loadSettings()
     // maliyeti 166 -> 44). aggKi UI ölçeğidir (gerçek Ki = aggKi*0.01).
     // Defaults: manevralı PID öğrenmenin (drive/brake/turn) bulduğu set
     // (cost 43.8 -> 30.7; canlı sürüş varsayılanları üzerinde eğitildi).
-    aggKp     = settings.value("aggKp",     32.7f).toFloat();
-    aggKi     = settings.value("aggKi",     83.0f).toFloat();   // UI ölçeği (gerçek 0.83)
-    aggKd     = settings.value("aggKd",      0.138f).toFloat();
+    // Defaults (2026-12-02): yeni kontrol koduyla (200 Hz PWM, az gecikmeli
+    // türev, gyro ±500°/s) HİÇ DÜŞMEDEN tamamlanan 40 denemelik PID
+    // öğrenmenin sonucu: Kp=49.2 Ki=0.35 Kd=0.947 (cost 65.2 -> 38.1).
+    aggKp     = settings.value("aggKp",     47.9f).toFloat();
+    aggKi     = settings.value("aggKi",     49.4f).toFloat();   // UI ölçeği (gerçek 0.49)
+    aggKd     = settings.value("aggKd",      0.94f).toFloat();
     // Varsayılan 0°: trim şasiden şasiye değişir, nötr başlangıç doğrusu.
     // Kullanıcının slider'dan bulduğu değer settings.ini'ye kaydedilir ve
     // her zaman önceliklidir (bu robotta kayıtlı değer: -5).
@@ -120,8 +124,20 @@ void RobotControl::loadSettings()
     spdKi      = settings.value("spdKi",      0.45f).toFloat();
     spdMaxTilt = settings.value("spdMaxTilt", 7.0f).toFloat();
     spdMaxVel  = settings.value("spdMaxVel",  5.0f).toFloat();
-    spdTiltSlew = settings.value("spdTiltSlew", 0.04f).toFloat();
-    softPwmRange_ = std::clamp(settings.value("softPwmRange", 100).toInt(), 50, 255);
+    spdTiltSlew = settings.value("spdTiltSlew", 0.06f).toFloat();
+    softPwmRange_ = std::clamp(settings.value("softPwmRange", 50).toInt(), 50, 255);
+    motorTest_     = settings.value("motorTest", false).toBool();
+    motorDeadL_    = std::clamp(settings.value("motorDeadL", 0).toInt(), 0, 80);
+    motorDeadR_    = std::clamp(settings.value("motorDeadR", 0).toInt(), 0, 80);
+    adaptEnabled_  = settings.value("autoAdapt", true).toBool();
+    adaptAnchorKp_ = settings.value("adaptAnchorKp", aggKp).toFloat();
+    adaptAnchorKi_ = settings.value("adaptAnchorKi", aggKi).toFloat();
+    adaptAnchorKd_ = settings.value("adaptAnchorKd", aggKd).toFloat();
+    if (adaptAnchorKp_ <= 0.0f || adaptAnchorKd_ <= 0.0f || adaptAnchorKi_ <= 0.0f) {
+        adaptAnchorKp_ = aggKp; adaptAnchorKi_ = aggKi; adaptAnchorKd_ = aggKd;
+    }
+    pidAdapter_.reset({aggKp, aggKi * 0.01f, aggKd},
+                      {adaptAnchorKp_, adaptAnchorKi_ * 0.01f, adaptAnchorKd_});
     autoZeroSaved_ = autoZeroIntegral;
     learnMoveCmd_ = settings.value("learnMoveCmd", 60).toInt();
     learnTurnCmd_ = settings.value("learnTurnCmd", 20).toInt();
@@ -157,6 +173,13 @@ void RobotControl::saveSettings()
     settings.setValue("spdMaxVel",       spdMaxVel);
     settings.setValue("spdTiltSlew",     spdTiltSlew);
     settings.setValue("softPwmRange",    softPwmRange_);
+    settings.setValue("motorTest",       motorTest_);
+    settings.setValue("motorDeadL",      motorDeadL_);
+    settings.setValue("motorDeadR",      motorDeadR_);
+    settings.setValue("autoAdapt",       adaptEnabled_);
+    settings.setValue("adaptAnchorKp",   adaptAnchorKp_);
+    settings.setValue("adaptAnchorKi",   adaptAnchorKi_);
+    settings.setValue("adaptAnchorKd",   adaptAnchorKd_);
     autoZeroSaved_ = autoZeroIntegral;
     settings.setValue("learnMoveCmd",    learnMoveCmd_);
     settings.setValue("learnTurnCmd",    learnTurnCmd_);
@@ -444,7 +467,7 @@ void RobotControl::resetControlState()
     chassisVelFilt_ = 0.0f;
     posHoldActive_ = false;
     // Yaw hold — re-lock current heading
-    lockedYawDiff_ = encR_eff - encL_eff;
+    lockedYawDiff_ = encL_eff - encR_eff;
     lastYawDiff_ = lockedYawDiff_;
     yawDiffVelFilt_ = 0.0f;
     yawHoldActive_ = false;
@@ -816,6 +839,24 @@ void RobotControl::controlLoop(float /*dt*/)
         baseKp = g.kp;
         baseKi = g.ki;
         baseKd = g.kd;
+    } else if (adaptEnabled_) {
+        // Kazançlar dışarıdan değişti mi (slider, tam PID öğrenme sonucu)?
+        // Öyleyse o değer yeni ÇAPA olur ve sürekli ayar oradan başlar.
+        PidAdapter::Gains b = pidAdapter_.base();
+        if (std::fabs(b.kp - aggKp) > 1e-3f ||
+            std::fabs(b.ki - aggKi * 0.01f) > 1e-4f ||
+            std::fabs(b.kd - aggKd) > 1e-4f) {
+            adaptAnchorKp_ = aggKp; adaptAnchorKi_ = aggKi; adaptAnchorKd_ = aggKd;
+            pidAdapter_.reset({aggKp, aggKi * 0.01f, aggKd},
+                              {aggKp, aggKi * 0.01f, aggKd});
+            saveDirty = true;
+        }
+        // Sakin duruşta küçük bir aday deneniyor olabilir; aksi halde
+        // bu, slider değerlerinin aynısıdır.
+        PidAdapter::Gains g = pidAdapter_.gains();
+        baseKp = g.kp;
+        baseKi = g.ki;
+        baseKd = g.kd;
     }
 
     // İntegratör DONDURULUR (Ki sıfırlanmaz): Ki'yi 0 yapmak I katkısını
@@ -860,7 +901,9 @@ void RobotControl::controlLoop(float /*dt*/)
     if (needR > 0)      turnBias = +needR;
     else if (needL > 0) turnBias = -needL;
 
-    long yawDiff = encR_eff - encL_eff;
+    // Encoder etiketleri motorlarla eşlendi (constants.h); kontrolün fiziksel
+    // işareti değişmesin diye fark da çevrildi: önde giden teker yavaşlatılır.
+    long yawDiff = encL_eff - encR_eff;
     float yawDiffVelRaw = (float)(yawDiff - lastYawDiff_);
     lastYawDiff_ = yawDiff;
     yawDiffVelFilt_ = (1.0f - YAW_VEL_ALPHA) * yawDiffVelFilt_
@@ -978,9 +1021,35 @@ void RobotControl::controlLoop(float /*dt*/)
     if (std::abs(rawL) < PWM_MIN) rawL = 0;
     if (std::abs(rawR) < PWM_MIN) rawR = 0;
 
+    // Motor başına ölü bölge telafisi: kalkış eşiği yüksek olan motora sabit
+    // ek PWM. Motor testi iki motorun eşiğini ölçüp FARKI buraya yazar; böylece
+    // aynı komutta iki teker de aynı anda harekete geçer (yoksa zayıf taraf
+    // geride kalır ve robot o yöne döner).
+    if (rawL != 0) rawL = std::clamp(rawL + (rawL > 0 ? motorDeadL_ : -motorDeadL_), -PWM_LIMIT, PWM_LIMIT);
+    if (rawR != 0) rawR = std::clamp(rawR + (rawR > 0 ? motorDeadR_ : -motorDeadR_), -PWM_LIMIT, PWM_LIMIT);
+
     pwmL_ = rawL;
     pwmR_ = rawR;
     applyMotors(pwmL_, pwmR_);
+
+    // ---- Sürekli ince ayar (düğmesiz) ----
+    // Yalnızca robot komutsuz ve sakin dururken ilerler; aksi halde mevcut
+    // kazançlara döner ve bekler.
+    if (!learnActive && adaptEnabled_) {
+        const bool calm = curSpeed == 0 && turnBias == 0 &&
+                          zeroSpeedFrames_ >= 400 &&
+                          armRampCount_ >= ARM_RAMP_SAMPLES &&
+                          std::fabs(chassisVelFilt_) < 1.5f &&
+                          slipFrames_ == 0;
+        const int pwmAbsA = std::max(std::abs(pwmL_), std::abs(pwmR_));
+        if (pidAdapter_.step(calm, angErr, gyroRateX_, pwmAbsA)) {
+            PidAdapter::Gains b = pidAdapter_.base();
+            aggKp = b.kp;
+            aggKi = b.ki * 100.0f;   // gerçek ölçekten UI ölçeğine
+            aggKd = b.kd;
+            saveDirty = true;
+        }
+    }
 
     // ---- PID öğrenme modu: örnek besle / sonucu işle ----
     if (learnActive) {
@@ -1054,9 +1123,73 @@ RobotControl::Telemetry RobotControl::getTelemetry()
 
 // ---------------- Thread ----------------
 
+// Tek seferlik motor/encoder eşleme testi (settings.ini: motorTest=true).
+// Robot YATIK ve tekerlekler BOŞTA olmalı. Her motor tek başına, iki güç
+// seviyesinde, ileri ve geri 0.5 s çalıştırılır; iki encoder'ın saydığı
+// değer yazılır. Buradan şunlar okunur:
+//   - "L" motoru hangi sayacı döndürüyor (encoder'lar çapraz mı?)
+//   - + PWM, + sayım veriyor mu (işaretler tutarlı mı?)
+//   - iki motor aynı güçte aynı kadar dönüyor mu (biri zayıf mı?)
+void RobotControl::runMotorTest()
+{
+    qDebug("[MOTORTEST] starting - robot must lie down with wheels free");
+    QThread::msleep(1500);
+    const int levels[2] = { 40, 90 };
+    for (int side = 0; side < 2; ++side) {
+        for (int lv = 0; lv < 2; ++lv) {
+            for (int dir = +1; dir >= -1; dir -= 2) {
+                const int pwm = dir * levels[lv];
+                const long l0 = encoderInvertL_ ? -encLeftTicks_  : encLeftTicks_;
+                const long r0 = encoderInvertR_ ? -encRightTicks_ : encRightTicks_;
+                if (side == 0) applyMotors(pwm, 0); else applyMotors(0, pwm);
+                QThread::msleep(500);
+                stopMotors();
+                QThread::msleep(400);
+                const long l1 = encoderInvertL_ ? -encLeftTicks_  : encLeftTicks_;
+                const long r1 = encoderInvertR_ ? -encRightTicks_ : encRightTicks_;
+                qDebug().noquote() << QString::asprintf(
+                    "[MOTORTEST] motor %s pwm=%+4d  ->  encL=%+5ld  encR=%+5ld",
+                    side == 0 ? "L" : "R", pwm, l1 - l0, r1 - r0);
+            }
+        }
+    }
+    // ---- Kalkış eşiği taraması ----
+    // Her motor duruştan başlatılır, PWM 10'dan itibaren 5'er artırılır;
+    // tekerin 0.3 s'de 40 tick'ten fazla döndüğü ilk değer o yönün eşiğidir.
+    int thr[2] = { 0, 0 };
+    for (int side = 0; side < 2; ++side) {
+        for (int dir = +1; dir >= -1; dir -= 2) {
+            int found = 120;
+            for (int p = 10; p <= 120; p += 5) {
+                const long e0 = (side == 0) ? encLeftTicks_ : encRightTicks_;
+                if (side == 0) applyMotors(dir * p, 0); else applyMotors(0, dir * p);
+                QThread::msleep(300);
+                stopMotors();
+                QThread::msleep(300);
+                const long e1 = (side == 0) ? encLeftTicks_ : encRightTicks_;
+                if (std::labs(e1 - e0) > 40) { found = p; break; }
+            }
+            qDebug().noquote() << QString::asprintf("[MOTORTEST] motor %s %s start threshold pwm=%d",
+                side == 0 ? "L" : "R", dir > 0 ? "fwd" : "rev", found);
+            thr[side] = std::max(thr[side], found);
+        }
+    }
+    const int thrMin = std::min(thr[0], thr[1]);
+    motorDeadL_ = std::clamp(thr[0] - thrMin, 0, 80);
+    motorDeadR_ = std::clamp(thr[1] - thrMin, 0, 80);
+    qDebug().noquote() << QString::asprintf(
+        "[MOTORTEST] thresholds L=%d R=%d  ->  saved motorDeadL=%d motorDeadR=%d",
+        thr[0], thr[1], motorDeadL_, motorDeadR_);
+
+    qDebug("[MOTORTEST] done");
+    motorTest_ = false;      // tek seferlik
+    saveSettings();
+}
+
 void RobotControl::run()
 {
     stopMotors();
+    if (motorTest_) runMotorTest();
 
     QThread::currentThread()->setPriority(QThread::TimeCriticalPriority);
 

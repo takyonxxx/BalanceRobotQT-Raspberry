@@ -70,7 +70,7 @@ class PIDSettings: UIView, Modal {
     
     @objc func changeDValue(_ sender: UISlider)
     {
-        let formatted = String(format: "%.1f", sender.value / 10.0)
+        let formatted = String(format: "%.2f", sender.value / 50.0)   // bayt = Kd × 50
         var valueInt = UInt8(sender.value)
         let data = Data(bytes: &valueInt, count: MemoryLayout.size(ofValue: valueInt))
         BluetoothService.shared.sendCommand(msgId: mPD, data: data)
@@ -111,7 +111,7 @@ class PIDSettings: UIView, Modal {
     
     @objc func setDValue(value: Float)
     {
-        let formatted = String(format: "%.1f", value / 10.0)
+        let formatted = String(format: "%.2f", value / 50.0)   // bayt = Kd × 50
         dValueLabel.text = formatted
         dSlider.setValue(Float(value), animated: false)
     }
@@ -237,7 +237,7 @@ class PIDSettings: UIView, Modal {
         dSlider.maximumTrackTintColor = .red
         dSlider.thumbTintColor = .black
         
-        dSlider.maximumValue = 100
+        dSlider.maximumValue = 250   // Kd 0..5.00 (bayt = Kd × 50)
         dSlider.minimumValue = 0
         setDValue(value : 0)
         

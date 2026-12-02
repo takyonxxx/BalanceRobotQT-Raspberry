@@ -14,6 +14,7 @@ SOURCES += main.cpp \
     mpu6050.cpp \
     pid.cpp \
     pidautotuner.cpp \
+    pidadapter.cpp \
     voiceassistant.cpp \
     llmclient.cpp \
     robotcontrol.cpp
@@ -28,6 +29,7 @@ HEADERS += \
     mpu6050.h \
     pid.h \
     pidautotuner.h \
+    pidadapter.h \
     voiceassistant.h \
     llmclient.h \
     robotcontrol.h

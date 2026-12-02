@@ -1,6 +1,7 @@
 #include "pidautotuner.h"
 #include <QDebug>
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
 #include <limits>
 
@@ -80,7 +81,7 @@ QString PidAutoTuner::takeStatus()
 
 float PidAutoTuner::clampGain(int idx, float v) const
 {
-    return std::clamp(v, GMIN[idx], GMAX[idx]);
+    return std::clamp(v, lo_[idx], hi_[idx]);
 }
 
 void PidAutoTuner::applyParamVector()
@@ -111,6 +112,22 @@ void PidAutoTuner::finish(const char *reason)
     disturbanceDeg_ = 0.0f;
     motionSpeedCmd_ = 0;
     motionTurnCmd_  = 0;
+    // Uçurum payı: en iyi set, robotu deviren bir değere %10'dan yakınsa
+    // geri çekilir (devrilme sınırının hemen dibinde çalışmasın).
+    {
+        float v[3] = { bestGains_.kp, bestGains_.kd, bestGains_.ki };
+        static const char *nm[3] = { "Kp", "Kd", "Ki" };
+        for (int k = 0; k < 3; ++k) {
+            const float before = v[k];
+            if (failHi_[k] > 0.0f && v[k] > 0.90f * failHi_[k]) v[k] = 0.90f * failHi_[k];
+            if (failLo_[k] > 0.0f && v[k] < 1.10f * failLo_[k]) v[k] = 1.10f * failLo_[k];
+            v[k] = std::clamp(v[k], GMIN[k], GMAX[k]);
+            if (v[k] != before)
+                pushStatus(QString::asprintf("safety margin: %s %.3f -> %.3f (fell at %.3f)",
+                    nm[k], before, v[k], v[k] < before ? failHi_[k] : failLo_[k]));
+        }
+        bestGains_.kp = v[0]; bestGains_.kd = v[1]; bestGains_.ki = v[2];
+    }
     currentGains_ = bestGains_;
     active_.store(false);
     stopRequest_.store(false);
@@ -126,8 +143,17 @@ void PidAutoTuner::evalDone(float cost)
     evalCount_++;
 
     if (!baselineDone_) {
-        // First evaluation measures the STARTING gains — this is the
-        // reference the search has to beat.
+        // The STARTING gains are measured TWICE and averaged — this is the
+        // reference the search has to beat, so it must not be a lucky/unlucky
+        // single sample.
+        if (!baseHalf_) {
+            baseHalf_ = true;
+            pendingCost_ = cost;
+            pushStatus(QString::asprintf("baseline 1/2 cost=%.1f", cost));
+            startCandidate(currentGains_);
+            return;
+        }
+        cost = 0.5f * (pendingCost_ + cost);
         baselineDone_ = true;
         bestCost_ = cost;
         bestGains_ = currentGains_;
@@ -135,58 +161,108 @@ void PidAutoTuner::evalDone(float cost)
         // Begin perturbing param 0 (Kp), stage 0 (p+dp).
         paramIdx_ = 0;
         twiddleStage_ = 0;
-        p_[paramIdx_] += dp_[paramIdx_];
+        roundFailed_ = false;
+        pBase_ = p_[paramIdx_];
+        p_[paramIdx_] = clampGain(paramIdx_, pBase_ + dp_[paramIdx_]);
+        if (p_[paramIdx_] - pBase_ <= 0.25f * dp_[paramIdx_]) {
+            // Artı yönde yer yok (üst sınırdayız): doğrudan eksi yönü dene.
+            p_[paramIdx_] = clampGain(paramIdx_, pBase_ - dp_[paramIdx_]);
+            twiddleStage_ = 1;
+        }
         applyParamVector();
         startCandidate(currentGains_);
         return;
     }
 
-    bool improved = std::isfinite(cost) && (cost < bestCost_);
+    // En iyiden iyi görünen aday: hemen kabul etme, bir kez daha ölç.
+    if (std::isfinite(cost) && !confirming_ && cost < bestCost_) {
+        confirming_ = true;
+        pendingCost_ = cost;
+        pushStatus(QString::asprintf(
+            "eval %d/%d p%d%s cost=%.1f best=%.1f - looks better, measuring again",
+            evalCount_, MAX_EVALS, paramIdx_, twiddleStage_ == 0 ? "+" : "-", cost, bestCost_));
+        if (evalCount_ >= MAX_EVALS) { finish("max evals"); return; }
+        startCandidate(currentGains_);
+        return;
+    }
+    char avgNote[48] = "";
+    bool bothBetter = false;
+    if (confirming_) {
+        confirming_ = false;
+        if (std::isfinite(cost)) {
+            // Logda iki ölçüm de görünsün: "(avg of 28.8, 41.4)"
+            snprintf(avgNote, sizeof(avgNote), " (avg of %.1f, %.1f)", pendingCost_, cost);
+            // Kabul için İKİ ölçümün de en iyiyi geçmesi gerekir: biri 30
+            // biri 58 çıkan aday (ortalaması iyi görünse bile) güvenilmezdir.
+            bothBetter = pendingCost_ < bestCost_ && cost < bestCost_;
+            cost = 0.5f * (pendingCost_ + cost);   // iki ölçümün ortalaması
+        }
+    }
+
+    // Aday robotu devirdi / elendi: bu değeri o yönün yeni sınırı yap
+    // (denenen değer ile başlangıcın ortası) - aynı yere tekrar gidilmesin.
+    if (!std::isfinite(cost)) {
+        roundFailed_ = true;
+        const float mid = 0.5f * (pBase_ + p_[paramIdx_]);
+        const float failed = p_[paramIdx_];
+        if (failed > pBase_) {
+            hi_[paramIdx_] = std::min(hi_[paramIdx_], mid);
+            if (failHi_[paramIdx_] <= 0.0f || failed < failHi_[paramIdx_]) failHi_[paramIdx_] = failed;
+        } else if (failed < pBase_) {
+            lo_[paramIdx_] = std::max(lo_[paramIdx_], mid);
+            if (failed > failLo_[paramIdx_]) failLo_[paramIdx_] = failed;
+        }
+    }
+
+    bool improved = std::isfinite(cost) && bothBetter && (cost < bestCost_);
     if (improved) {
         bestCost_ = cost;
         bestGains_ = currentGains_;
     }
 
+    // Elenen (düşen / erken kesilen) adayın ölçülmüş bir maliyeti yoktur;
+    // sayı yerine FAIL yazılır (eskiden yanıltıcı biçimde -1.0 görünüyordu).
+    char costTxt[16];
+    if (std::isfinite(cost)) snprintf(costTxt, sizeof(costTxt), "%.1f", cost);
+    else                     snprintf(costTxt, sizeof(costTxt), "FAIL");
     pushStatus(QString::asprintf(
-        "eval %d/%d p%d%s cost=%.1f best=%.1f Kp=%.1f Ki=%.2f Kd=%.3f",
+        "eval %d/%d p%d%s tried Kp=%.1f Ki=%.2f Kd=%.3f cost=%s%s -> %s (best so far %.1f)",
         evalCount_, MAX_EVALS, paramIdx_, twiddleStage_ == 0 ? "+" : "-",
-        std::isfinite(cost) ? cost : -1.0f, bestCost_,
-        currentGains_.kp, currentGains_.ki, currentGains_.kd));
+        currentGains_.kp, currentGains_.ki, currentGains_.kd,
+        costTxt, avgNote, improved ? "ACCEPTED, new best" : "rejected, best kept",
+        bestCost_));
 
     nextTwiddleStep(improved);
 }
 
 void PidAutoTuner::nextTwiddleStep(bool improved)
 {
-    // Standard Twiddle:
-    //   stage 0: tried p+dp.  better -> dp*=1.1, next param.
-    //                         worse  -> try p-dp (stage 1).
-    //   stage 1: tried p-dp.  better -> dp*=1.1, next param.
-    //                         worse  -> restore p, dp*=0.9, next param.
+    // Twiddle (pBase_ = parametrenin bozulmadan önceki değeri):
+    //   stage 0: pBase+dp denendi.  iyi -> dp*=1.1, sonraki parametre.
+    //                               kötü -> pBase-dp dene (stage 1).
+    //   stage 1: pBase-dp denendi.  iyi -> dp*=1.1, sonraki parametre.
+    //                               kötü -> pBase'e dön, dp küçült.
+    // Bir aday robotu devirdiyse adım 0.9 yerine 0.5 ile küçültülür.
     bool advanceParam = true;
+    const int i = paramIdx_;
 
-    if (twiddleStage_ == 0) {
-        if (improved) {
-            dp_[paramIdx_] *= 1.1f;
-        } else {
-            float minusVal = p_[paramIdx_] - 2.0f * dp_[paramIdx_];
-            if (clampGain(paramIdx_, minusVal) == minusVal) {
-                // Minus side is inside the bounds - evaluate it next.
-                p_[paramIdx_] = minusVal;
+    if (improved) {
+        dp_[i] *= 1.1f;                    // p_[i] yeni en iyi değerde kalır
+    } else {
+        bool tryMinus = false;
+        if (twiddleStage_ == 0) {
+            const float minusVal = clampGain(i, pBase_ - dp_[i]);
+            // Eksi tarafta anlamlı bir yer varsa onu dene.
+            if (pBase_ - minusVal > 0.25f * dp_[i]) {
+                p_[i] = minusVal;
                 twiddleStage_ = 1;
                 advanceParam = false;
-            } else {
-                // Minus side would leave the bounds - restore and shrink.
-                p_[paramIdx_] -= dp_[paramIdx_];
-                dp_[paramIdx_] *= 0.9f;
+                tryMinus = true;
             }
         }
-    } else { // stage 1 result
-        if (improved) {
-            dp_[paramIdx_] *= 1.1f;
-        } else {
-            p_[paramIdx_] += dp_[paramIdx_];       // restore original
-            dp_[paramIdx_] *= 0.9f;
+        if (!tryMinus) {
+            p_[i] = pBase_;                // geri al
+            dp_[i] *= roundFailed_ ? 0.5f : 0.9f;
         }
     }
 
@@ -194,7 +270,7 @@ void PidAutoTuner::nextTwiddleStep(bool improved)
     float sumDp = dp_[0] / std::max(p_[0], 1e-3f)
                 + dp_[1] / std::max(p_[1], 1e-3f)
                 + dp_[2] / std::max(p_[2], 1e-3f);
-    if (sumDp < 3.0f * CONVERGE_FRAC) {
+    if (advanceParam && sumDp < 3.0f * CONVERGE_FRAC) {
         finish("converged");
         return;
     }
@@ -204,9 +280,26 @@ void PidAutoTuner::nextTwiddleStep(bool improved)
     }
 
     if (advanceParam) {
-        twiddleStage_ = 0;
-        paramIdx_ = (paramIdx_ + 1) % 3;
-        p_[paramIdx_] += dp_[paramIdx_];
+        // Artı yönde yer kalan ilk parametreye geç (sınıra dayananı atla).
+        for (int k = 0; k < 3; ++k) {
+            paramIdx_ = (paramIdx_ + 1) % 3;
+            pBase_ = p_[paramIdx_];
+            const float plusVal = clampGain(paramIdx_, pBase_ + dp_[paramIdx_]);
+            twiddleStage_ = 0;
+            roundFailed_ = false;
+            if (plusVal - pBase_ > 0.25f * dp_[paramIdx_]) {
+                p_[paramIdx_] = plusVal;
+                break;
+            }
+            const float minusVal = clampGain(paramIdx_, pBase_ - dp_[paramIdx_]);
+            if (pBase_ - minusVal > 0.25f * dp_[paramIdx_]) {
+                p_[paramIdx_] = minusVal;
+                twiddleStage_ = 1;
+                break;
+            }
+            dp_[paramIdx_] *= 0.5f;        // iki yön de kapalı: adımı küçült, sıradakine bak
+            if (k == 2) { finish("converged"); return; }
+        }
     }
     applyParamVector();
     startCandidate(currentGains_);
@@ -233,9 +326,23 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
         p_[0] = beginGains_.kp;
         p_[1] = beginGains_.kd;
         p_[2] = beginGains_.ki;
+        // 20 adımlık kısa arama: adımlar küçük tutulur. Kd'yi bir kerede
+        // %30 artırmak (0.95 -> 1.23) robotu her seferinde deviriyordu.
         dp_[0] = std::max(0.10f * p_[0], 1.0f);     // Kp: ±10 %
-        dp_[1] = std::max(0.30f * p_[1], 0.10f);    // Kd: ±30 % (en az 0.10)
-        dp_[2] = std::max(0.30f * p_[2], 0.05f);    // Ki: ±30 %
+        dp_[1] = std::max(0.15f * p_[1], 0.05f);    // Kd: ±15 % (en az 0.05)
+        dp_[2] = std::max(0.20f * p_[2], 0.05f);    // Ki: ±20 %
+        for (int k = 0; k < 3; ++k) {
+            // Başlangıç sınır dışındaysa önce içeri çek, sonra ±%15 pencere aç.
+            p_[k]  = std::clamp(p_[k], GMIN[k], GMAX[k]);
+            hi_[k] = std::min(GMAX[k], p_[k] * (1.0f + RUN_TRAVEL));
+            lo_[k] = std::min(std::max(GMIN[k], p_[k] * (1.0f - RUN_TRAVEL)), hi_[k]);
+            failHi_[k] = 0.0f; failLo_[k] = 0.0f;
+        }
+        baseHalf_ = false;
+        confirming_ = false;
+        pBase_ = p_[0];
+        roundFailed_ = false;
+        calmCount_ = 0;
         applyParamVector();
         startCandidate(currentGains_);
     }
@@ -246,30 +353,21 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
         return true;
     }
 
-    // A fall anywhere during a candidate — infinite cost, revert, continue
-    // (up to MAX_FALLS, then abort with the best-so-far).
+    // Düşme: aday elenir ama öğrenme BİTMEZ. Toparlanma fazına geçilir;
+    // robot kaldırılıp en iyi kazançlarla sakin durunca sıradaki adaya
+    // devam edilir (maliyet = sonsuz, evalDone Recover sonunda çağrılır).
     if (fallFlag_.exchange(false)) {
-        // Dusme aninda manevra komutlari SIFIRLANIR - kullanici robotu
-        // dik konuma getirip auto-arm oldugunda robot aniden surulmez;
-        // yeni aday temiz bir Settle fazıyla kaldigi yerden devam eder.
         motionSpeedCmd_ = 0;
         motionTurnCmd_  = 0;
         disturbanceDeg_ = 0.0f;
         fallCount_++;
-        pushStatus(QString::asprintf("FALL during eval (%d/%d) - stand the robot up to continue",
-                                     fallCount_, MAX_FALLS));
-        if (fallCount_ >= MAX_FALLS) {
-            finish("too many falls");
-            return true;
-        }
-        if (baselineDone_) {
-            candidateFailed_ = true;
-            evalDone(std::numeric_limits<float>::infinity());
-        } else {
-            // Fell while measuring the baseline — restart the baseline.
-            startCandidate(currentGains_);
-        }
-        return !active_.load();
+        pushStatus(QString::asprintf("FALL during eval (%d) - stand the robot up to continue",
+                                     fallCount_));
+        candidateFailed_ = true;
+        phase_ = Phase::Recover;
+        loopCount_ = 0;
+        calmCount_ = 0;
+        return false;
     }
 
     // Joystick touched mid-evaluation → measurements are contaminated.
@@ -295,6 +393,7 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
         candidateFailed_ = true;
         phase_ = Phase::Recover;
         loopCount_ = 0;
+        calmCount_ = 0;
         pushStatus(QString::asprintf(
             "candidate bailed out (err %.1f deg, rate %.0f) Kp=%.1f Ki=%.2f Kd=%.3f",
             angleErrDeg, gyroRateDps, currentGains_.kp, currentGains_.ki, currentGains_.kd));
@@ -307,7 +406,16 @@ bool PidAutoTuner::feedSample(float angleErrDeg, float gyroRateDps,
 
     case Phase::Recover:
         loopCount_++;
-        if (loopCount_ >= RECOVER_LOOPS) {
+        if (std::fabs(angleErrDeg) < CALM_ERR_DEG && std::fabs(gyroRateDps) < CALM_RATE_DPS)
+            calmCount_++;
+        else
+            calmCount_ = 0;
+        if ((loopCount_ >= RECOVER_LOOPS && calmCount_ >= CALM_LOOPS) ||
+            loopCount_ >= RECOVER_TIMEOUT) {
+            if (!baselineDone_) {
+                startCandidate(currentGains_);      // baseline ölçümünü yeniden başlat
+                return false;
+            }
             evalDone(std::numeric_limits<float>::infinity());
             return !active_.load();
         }

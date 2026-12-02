@@ -119,16 +119,28 @@ private:
     // Büyüyen salınım açı hatasından önce gyro hızında görünür.
     static constexpr float BAIL_RATE_DPS      = 160.0f;
     static constexpr int   RECOVER_LOOPS      = 500;    // 2.5 s
-    static constexpr int   MAX_EVALS          = 40;     // hard cap (~8 min)
-    static constexpr int   MAX_FALLS          = 5;      // manevrali testte pay genis
+    static constexpr int   MAX_EVALS          = 20;     // hard cap (~4 min)
+    // Düşme öğrenmeyi BİTİRMEZ: aday elenir, robot kaldırılıp sakinleşince
+    // sıradaki adaya geçilir. Toparlanma (Recover) fazı, robot bu kadar döngü
+    // kesintisiz sakin kalmadan bitmez (kaldırılırken yeni aday başlamasın).
+    static constexpr int   CALM_LOOPS         = 300;    // 1.5 s
+    static constexpr float CALM_ERR_DEG       = 2.0f;
+    static constexpr float CALM_RATE_DPS      = 50.0f;
+    static constexpr int   RECOVER_TIMEOUT    = 4000;   // 20 s sonra yine de devam
     static constexpr float CONVERGE_FRAC      = 0.05f;  // sum(dp)/sum(p)
 
     // Gain bounds: [kp, kd, ki] order (twiddle tunes kd before ki — damping
     // is what fixes the "falls over after a push" symptom).
-    static constexpr float GMIN[3] = { 5.0f, 0.010f, 0.05f };
+    // Sınırlar BU robotun öğrenme kayıtlarından: Kp 53-58 arasında tekrar
+    // tekrar devrildi (53.2, 55.6, 58.5), Kd 1.09-1.23'te devrildi, Kd 0.58
+    // civarı devrilme sınırına yakındı. Arama bu bölgelere hiç girmez.
+    static constexpr float GMIN[3] = { 5.0f, 0.50f, 0.05f };
     // Kd üst sınırı 0.60 → 2.0: düşme kayıtları sönümlemenin (D) P'nin
     // yanında yok denecek kadar küçük kaldığını gösterdi.
-    static constexpr float GMAX[3] = { 60.0f, 2.00f, 1.50f };
+    static constexpr float GMAX[3] = { 52.0f, 1.00f, 1.50f };
+    // Tek bir öğrenme turu başlangıç değerinden en fazla bu kadar uzaklaşır
+    // (gürültülü ölçümle adım adım sürüklenip gitmesin).
+    static constexpr float RUN_TRAVEL = 0.15f;
 
     // ---- twiddle state ----
     float  p_[3]  = {0, 0, 0};      // [kp, kd, ki]
@@ -139,6 +151,25 @@ private:
     float  bestCost_{0.0f};
     int    evalCount_{0};
     int    fallCount_{0};
+    float  pBase_{0.0f};            // denenmekte olan parametrenin bozulmadan önceki değeri
+    bool   roundFailed_{false};     // bu parametre turunda bir aday devirdi/elendi mi
+    // Bir adayın robotu devirdiği/elendiği değerler öğrenilir ve o yönde
+    // bir daha o kadar uzağa gidilmez (GMIN/GMAX içinde daralan sınırlar).
+    float  lo_[3] = {0, 0, 0};
+    float  hi_[3] = {0, 0, 0};
+    int    calmCount_{0};
+    // Ölçüm gürültüsüne karşı: aynı kazançların maliyeti ölçümden ölçüme
+    // çok oynuyor (aynı set bir turda 25, sonrakinde 45). Bu yüzden
+    //  - başlangıç (baseline) İKİ kez ölçülüp ortalanır,
+    //  - "en iyiden iyi" çıkan aday hemen kabul edilmez; bir kez daha ölçülür
+    //    ve iki ölçümün ORTALAMASI en iyiyi geçerse kabul edilir.
+    bool   baseHalf_{false};
+    bool   confirming_{false};
+    float  pendingCost_{0.0f};
+    // Robotu deviren en yakın değerler (parametre başına). Bitişte en iyi
+    // set bu değerlere %10'dan fazla yaklaşmışsa geri çekilir.
+    float  failHi_[3] = {0, 0, 0};
+    float  failLo_[3] = {0, 0, 0};
 
     int    moveCmd_{60};    // nazik varsayilan (needSpeed 0-180 olcegi)
     int    turnCmd_{20};    // nazik varsayilan (turn 0-60 olcegi)
